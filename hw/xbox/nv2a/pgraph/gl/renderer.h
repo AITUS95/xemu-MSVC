@@ -211,6 +211,11 @@ typedef struct PGRAPHGLState {
     QemuEvent dirty_surfaces_download_complete; // common
 
     TextureBinding *texture_binding[NV2A_MAX_TEXTURES];
+    /*
+     * True when every target of the unit is known to be bound to 0, so the
+     * per-draw unbind of a disabled stage can be skipped.
+     */
+    bool texture_unit_unbound[NV2A_MAX_TEXTURES];
     Lru texture_cache;
     TextureLruNode *texture_cache_entries;
     uint64_t texture_dirty_generation;
@@ -267,6 +272,15 @@ typedef struct PGRAPHGLState {
     PshUniformValues prev_psh_values;
     bool uniform_cache_valid;
 } PGRAPHGLState;
+
+/*
+ * Call after binding a texture on whichever unit happens to be active, outside
+ * of pgraph_gl_bind_textures' own bookkeeping.
+ */
+static inline void pgraph_gl_invalidate_texture_units(PGRAPHGLState *r)
+{
+    memset(r->texture_unit_unbound, 0, sizeof(r->texture_unit_unbound));
+}
 
 static inline void pgraph_gl_set_vertex_attrib_array(PGRAPHGLState *r,
                                                      unsigned int index,
