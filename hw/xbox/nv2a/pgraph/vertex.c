@@ -152,12 +152,219 @@ void pgraph_reset_draw_arrays(PGRAPHState *pg)
     pg->draw_arrays_prevent_connect = false;
 }
 
+/*
+ * Fog carryover only needs the final oFog value, so each cached program is
+ * reduced to the steps that can affect it. A backwards liveness pass over
+ * register components decides which MAC/ILU operations to keep; the rest are
+ * dropped. If oFog is never written, there is nothing to execute at all.
+ */
+struct VshCarryProgram {
+    Nv2aVshProgram program; /* fog slice; steps == NULL if oFog is unwritten */
+    bool all_context;       /* a relative read may touch any constant */
+    uint8_t num_context;
+    uint8_t context[NV2A_VERTEXSHADER_CONSTANTS]; /* constants read */
+};
+
+#define VSH_CARRY_NUM_TEMPS 12
+#define VSH_CARRY_NUM_OUTPUTS 13
+#define VSH_CARRY_R12 12 /* reading r12 reads oPos */
+
+/* Live components per register, bit n = component n (x = bit 0) */
+typedef struct VshCarryLiveness {
+    uint8_t temp[VSH_CARRY_NUM_TEMPS];
+    uint8_t out[VSH_CARRY_NUM_OUTPUTS];
+    uint8_t context[NV2A_VERTEXSHADER_CONSTANTS];
+    uint8_t address;
+    bool all_context;
+} VshCarryLiveness;
+
+static uint8_t vsh_carry_written_components(const Nv2aVshOutput *out)
+{
+    uint8_t c = ((out->writemask & NV2AWM_X) ? 1 : 0) |
+                ((out->writemask & NV2AWM_Y) ? 2 : 0) |
+                ((out->writemask & NV2AWM_Z) ? 4 : 0) |
+                ((out->writemask & NV2AWM_W) ? 8 : 0);
+
+    /* A masked oFog write without x still sets x (see apply_fog_writemask) */
+    if (out->type == NV2ART_OUTPUT && out->index == NV2AOR_FOG_COORD && c) {
+        c |= 1;
+    }
+    return c;
+}
+
+static uint8_t *vsh_carry_live_slot(VshCarryLiveness *l,
+                                    const Nv2aVshOutput *out)
+{
+    switch (out->type) {
+    case NV2ART_TEMPORARY:
+        return out->index < VSH_CARRY_NUM_TEMPS ? &l->temp[out->index] : NULL;
+    case NV2ART_OUTPUT:
+        return out->index < VSH_CARRY_NUM_OUTPUTS ? &l->out[out->index] : NULL;
+    case NV2ART_CONTEXT:
+        return out->index < NV2A_VERTEXSHADER_CONSTANTS ?
+                   &l->context[out->index] : NULL;
+    case NV2ART_ADDRESS:
+        return &l->address;
+    default:
+        return NULL;
+    }
+}
+
+static bool vsh_carry_op_needed(VshCarryLiveness *l,
+                                const Nv2aVshOperation *op)
+{
+    if (op->opcode == NV2AOP_NOP) {
+        return false;
+    }
+    for (int i = 0; i < ARRAY_SIZE(op->outputs); i++) {
+        const Nv2aVshOutput *out = &op->outputs[i];
+        uint8_t written = vsh_carry_written_components(out);
+        if (!written) {
+            continue;
+        }
+        if (out->type == NV2ART_CONTEXT && l->all_context) {
+            return true;
+        }
+        uint8_t *slot = vsh_carry_live_slot(l, out);
+        if (slot && (*slot & written)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void vsh_carry_op_kill(VshCarryLiveness *l, const Nv2aVshOperation *op)
+{
+    for (int i = 0; i < ARRAY_SIZE(op->outputs); i++) {
+        const Nv2aVshOutput *out = &op->outputs[i];
+        if (out->type == NV2ART_CONTEXT && l->all_context) {
+            continue; /* individual constants can't be tracked any more */
+        }
+        uint8_t *slot = vsh_carry_live_slot(l, out);
+        if (slot) {
+            *slot &= ~vsh_carry_written_components(out);
+        }
+    }
+}
+
+static void vsh_carry_mark_input(VshCarryLiveness *l, const Nv2aVshInput *in)
+{
+    uint8_t read = 0;
+    for (int i = 0; i < 4; i++) {
+        read |= 1 << (in->swizzle[i] & 3);
+    }
+
+    switch (in->type) {
+    case NV2ART_TEMPORARY:
+        if (in->index == VSH_CARRY_R12) {
+            l->out[NV2AOR_POS] |= read;
+        } else if (in->index < VSH_CARRY_NUM_TEMPS) {
+            l->temp[in->index] |= read;
+        }
+        break;
+    case NV2ART_CONTEXT:
+        if (in->is_relative) {
+            l->all_context = true;
+            l->address |= 1;
+        } else if (in->index < NV2A_VERTEXSHADER_CONSTANTS) {
+            l->context[in->index] |= read;
+        }
+        break;
+    default:
+        break; /* inputs are always provided in full */
+    }
+}
+
+static void vsh_carry_mark_reads(VshCarryLiveness *l,
+                                 const Nv2aVshOperation *op, bool is_ilu)
+{
+    /* Mirrors prepare_inputs(): ILU reads one input, MAC up to three */
+    int count = is_ilu ? 1 : ARRAY_SIZE(op->inputs);
+    for (int i = 0; i < count; i++) {
+        if (op->inputs[i].type == NV2ART_NONE) {
+            break;
+        }
+        vsh_carry_mark_input(l, &op->inputs[i]);
+    }
+}
+
+static VshCarryProgram *vsh_carry_build(const Nv2aVshProgram *full)
+{
+    int num_steps = 1;
+    while (!full->steps[num_steps - 1].is_final) {
+        num_steps++;
+    }
+
+    bool *keep_mac = g_new0(bool, num_steps);
+    bool *keep_ilu = g_new0(bool, num_steps);
+    VshCarryLiveness live = { 0 };
+    live.out[NV2AOR_FOG_COORD] = 0xf;
+
+    int kept = 0;
+    for (int i = num_steps - 1; i >= 0; i--) {
+        const Nv2aVshStep *step = &full->steps[i];
+
+        /* Both operations read their inputs before either one writes */
+        keep_mac[i] = vsh_carry_op_needed(&live, &step->mac);
+        keep_ilu[i] = vsh_carry_op_needed(&live, &step->ilu);
+        if (keep_mac[i]) {
+            vsh_carry_op_kill(&live, &step->mac);
+        }
+        if (keep_ilu[i]) {
+            vsh_carry_op_kill(&live, &step->ilu);
+        }
+        if (keep_mac[i]) {
+            vsh_carry_mark_reads(&live, &step->mac, false);
+        }
+        if (keep_ilu[i]) {
+            vsh_carry_mark_reads(&live, &step->ilu, true);
+        }
+        if (keep_mac[i] || keep_ilu[i]) {
+            kept++;
+        }
+    }
+
+    VshCarryProgram *cp = g_new0(VshCarryProgram, 1);
+    if (kept) {
+        Nv2aVshStep *out = g_new(Nv2aVshStep, kept);
+        int n = 0;
+        for (int i = 0; i < num_steps; i++) {
+            if (!keep_mac[i] && !keep_ilu[i]) {
+                continue;
+            }
+            out[n] = full->steps[i];
+            if (!keep_mac[i]) {
+                out[n].mac.opcode = NV2AOP_NOP;
+            }
+            if (!keep_ilu[i]) {
+                out[n].ilu.opcode = NV2AOP_NOP;
+            }
+            out[n].is_final = (n == kept - 1);
+            n++;
+        }
+        cp->program.steps = out;
+
+        cp->all_context = live.all_context;
+        for (int c = 0; !cp->all_context && c < NV2A_VERTEXSHADER_CONSTANTS;
+             c++) {
+            if (live.context[c]) {
+                cp->context[cp->num_context++] = c;
+            }
+        }
+    }
+
+    g_free(keep_mac);
+    g_free(keep_ilu);
+    return cp;
+}
+
 void pgraph_vsh_carryover_invalidate_cache(PGRAPHState *pg)
 {
     for (int i = 0; i < ARRAY_SIZE(pg->vsh_carry_cached_programs); ++i) {
-        if (pg->vsh_carry_cached_programs[i]) {
-            nv2a_vsh_program_destroy(pg->vsh_carry_cached_programs[i]);
-            g_free(pg->vsh_carry_cached_programs[i]);
+        VshCarryProgram *cp = pg->vsh_carry_cached_programs[i];
+        if (cp) {
+            g_free(cp->program.steps);
+            g_free(cp);
             pg->vsh_carry_cached_programs[i] = NULL;
         }
     }
@@ -197,24 +404,42 @@ void pgraph_vsh_carryover_update(PGRAPHState *pg)
         return;
     }
 
-    if (!pg->vsh_carry_cached_programs[program_start]) {
-        Nv2aVshProgram *program = g_new0(Nv2aVshProgram, 1);
+    VshCarryProgram *cp = pg->vsh_carry_cached_programs[program_start];
+    if (!cp) {
+        Nv2aVshProgram full = { 0 };
         Nv2aVshParseResult result = nv2a_vsh_parse_program(
-            program, pg->program_data[program_start],
+            &full, pg->program_data[program_start],
             NV2A_MAX_TRANSFORM_PROGRAM_LENGTH - program_start);
         if (result != NV2AVPR_SUCCESS) {
-            g_free(program);
             return;
         }
-        pg->vsh_carry_cached_programs[program_start] = program;
+        cp = vsh_carry_build(&full);
+        nv2a_vsh_program_destroy(&full);
+        pg->vsh_carry_cached_programs[program_start] = cp;
     }
 
-    Nv2aVshProgram *program = pg->vsh_carry_cached_programs[program_start];
+    if (!cp->program.steps) {
+        return; /* oFog is never written, the carried value is unchanged */
+    }
 
+    /*
+     * Only the registers the slice can read need defined values: inputs and
+     * outputs are small enough to set in full, temporaries and a0 start at
+     * zero, and only the constants the slice reads are copied.
+     */
     Nv2aVshCPUFullExecutionState execution_state;
-    Nv2aVshExecutionState state =
-        nv2a_vsh_emu_initialize_full_execution_state(&execution_state);
+    memset(execution_state.temp_regs, 0, sizeof(execution_state.temp_regs));
+    memset(execution_state.address_reg, 0,
+           sizeof(execution_state.address_reg));
+    Nv2aVshExecutionState state = {
+        execution_state.input_regs, execution_state.output_regs,
+        execution_state.temp_regs,  execution_state.context_regs,
+        execution_state.address_reg, NULL,
+    };
 
+    QEMU_BUILD_BUG_MSG(ARRAY_SIZE(pg->vertex_attributes) * 4 !=
+                           ARRAY_SIZE(execution_state.input_regs),
+                       "input_regs and vertex_attributes size mismatch");
     for (int i = 0; i < ARRAY_SIZE(pg->vertex_attributes); ++i) {
         memcpy(&execution_state.input_regs[i * 4],
                pg->vertex_attributes[i].inline_value, sizeof(float) * 4);
@@ -232,10 +457,18 @@ void pgraph_vsh_carryover_update(PGRAPHState *pg)
     QEMU_BUILD_BUG_MSG(sizeof(execution_state.context_regs) !=
                            sizeof(pg->vsh_constants),
                        "context_regs and vsh_constants size mismatch");
-    memcpy(execution_state.context_regs, pg->vsh_constants,
-           sizeof(execution_state.context_regs));
+    if (cp->all_context) {
+        memcpy(execution_state.context_regs, pg->vsh_constants,
+               sizeof(execution_state.context_regs));
+    } else {
+        for (int i = 0; i < cp->num_context; i++) {
+            int c = cp->context[i];
+            memcpy(&execution_state.context_regs[c * 4], pg->vsh_constants[c],
+                   sizeof(pg->vsh_constants[c]));
+        }
+    }
 
-    nv2a_vsh_emu_execute(&state, program);
+    nv2a_vsh_emu_execute(&state, &cp->program);
 
     memcpy(pg->vsh_carry_fog,
            &execution_state.output_regs[NV2AOR_FOG_COORD * 4],

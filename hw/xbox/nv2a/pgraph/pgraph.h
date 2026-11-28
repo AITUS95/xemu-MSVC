@@ -35,6 +35,7 @@
 #include "vsh_regs.h"
 
 typedef struct Nv2aVshProgram_ Nv2aVshProgram;
+typedef struct VshCarryProgram VshCarryProgram;
 
 typedef struct NV2AState NV2AState;
 typedef struct PGRAPHNullState PGRAPHNullState;
@@ -192,7 +193,7 @@ typedef struct PGRAPHState {
     bool program_data_dirty;
     float vsh_carry_fog[4];
     bool vsh_carry_cache_dirty;
-    Nv2aVshProgram *vsh_carry_cached_programs[NV2A_MAX_TRANSFORM_PROGRAM_LENGTH];
+    VshCarryProgram *vsh_carry_cached_programs[NV2A_MAX_TRANSFORM_PROGRAM_LENGTH];
 
     uint32_t vsh_constants[NV2A_VERTEXSHADER_CONSTANTS][4];
     bool vsh_constants_dirty[NV2A_VERTEXSHADER_CONSTANTS];
