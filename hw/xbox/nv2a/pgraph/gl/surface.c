@@ -1430,6 +1430,8 @@ static void update_surface_part(NV2AState *d, bool upload, bool color)
         if (should_create) {
             glGenTextures(1, &entry.gl_buffer);
             glBindTexture(GL_TEXTURE_2D, entry.gl_buffer);
+            /* Left bound on whichever unit is active */
+            pgraph_gl_invalidate_texture_units(r);
             NV2A_GL_DLABEL(GL_TEXTURE, entry.gl_buffer,
                            "%s format: %0X, width: %d, height: %d "
                            "(addr %" HWADDR_PRIx ")",

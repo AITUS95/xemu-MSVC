@@ -272,6 +272,7 @@ static void apply_texture_parameters(PGRAPHGLState *r,
 void pgraph_gl_bind_textures(NV2AState *d)
 {
     int i;
+    int active_unit = -1;
     PGRAPHState *pg = &d->pgraph;
     PGRAPHGLState *r = pg->gl_renderer_state;
 
@@ -281,14 +282,24 @@ void pgraph_gl_bind_textures(NV2AState *d)
         bool enabled = pgraph_is_texture_enabled(pg, i);
         /* FIXME: What happens if texture is disabled but stage is active? */
 
-        glActiveTexture(GL_TEXTURE0 + i);
         if (!enabled) {
+            /* Skip the unbinds if nothing was bound here since last time */
+            if (r->texture_unit_unbound[i]) {
+                continue;
+            }
+            glActiveTexture(GL_TEXTURE0 + i);
+            active_unit = i;
             glBindTexture(GL_TEXTURE_CUBE_MAP, 0);
             glBindTexture(GL_TEXTURE_1D, 0);
             glBindTexture(GL_TEXTURE_2D, 0);
             glBindTexture(GL_TEXTURE_3D, 0);
+            r->texture_unit_unbound[i] = true;
             continue;
         }
+
+        glActiveTexture(GL_TEXTURE0 + i);
+        active_unit = i;
+        r->texture_unit_unbound[i] = false;
 
         uint32_t filter = pgraph_reg_r(pg, NV_PGRAPH_TEXFILTER0 + i*4);
         uint32_t address = pgraph_reg_r(pg, NV_PGRAPH_TEXADDRESS0 + i*4);
@@ -515,6 +526,14 @@ void pgraph_gl_bind_textures(NV2AState *d)
         }
         r->texture_binding[i] = binding;
         pg->texture_dirty[i] = false;
+    }
+
+    /*
+     * Code that binds without selecting a unit (surface upload/creation)
+     * relied on the last unit being active; keep that unchanged.
+     */
+    if (active_unit != NV2A_MAX_TEXTURES - 1) {
+        glActiveTexture(GL_TEXTURE0 + NV2A_MAX_TEXTURES - 1);
     }
     NV2A_GL_DGROUP_END();
 }
