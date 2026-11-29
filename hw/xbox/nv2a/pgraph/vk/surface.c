@@ -1832,7 +1832,16 @@ void pgraph_vk_surface_update(NV2AState *d, bool upload, bool color_write,
         assert(r->color_binding->height == r->zeta_binding->height);
     }
 
-    expire_old_surfaces(d);
+    /*
+     * Surfaces only age when frame_time advances (used surfaces take the
+     * current frame_time), so scanning again within a frame finds nothing.
+     */
+    if (!r->surfaces_expired_frame_time_valid ||
+        r->surfaces_expired_frame_time != pg->frame_time) {
+        expire_old_surfaces(d);
+        r->surfaces_expired_frame_time = pg->frame_time;
+        r->surfaces_expired_frame_time_valid = true;
+    }
     prune_invalid_surfaces(r, num_invalid_surfaces_to_keep);
 }
 

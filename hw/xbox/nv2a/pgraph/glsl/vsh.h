@@ -98,11 +98,22 @@ void pgraph_glsl_set_vsh_state(PGRAPHState *pg, VshState *state);
 
 DECL_UNIFORM_TYPES(VshUniform, VSH_UNIFORM_DECL_X)
 
+/* Name of the separate c[] uniform block, see separate_constants_ubo */
+#define VSH_CONSTANTS_UBO_NAME "VshConstants"
+
 typedef struct GenVshGlslOptions {
     bool vulkan;
     bool prefix_outputs;
     bool use_push_constants_for_uniform_attrs;
     int ubo_binding;
+    /*
+     * Vulkan only: declare c[] and vshCarryFog (both change between most
+     * draws) in their own uniform block at constants_ubo_binding instead of
+     * in the main block, so the rarely changing uniforms and the per-draw
+     * ones can be uploaded apart.
+     */
+    bool separate_constants_ubo;
+    int constants_ubo_binding;
 } GenVshGlslOptions;
 
 MString *pgraph_glsl_gen_vsh(const VshState *state,

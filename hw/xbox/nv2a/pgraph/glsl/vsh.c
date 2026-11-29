@@ -174,6 +174,10 @@ MString *pgraph_glsl_gen_vsh(const VshState *state, GenVshGlslOptions opts)
              opts.use_push_constants_for_uniform_attrs)) {
             continue;
         }
+        if ((i == VshUniform_c || i == VshUniform_vshCarryFog) &&
+            opts.vulkan && opts.separate_constants_ubo) {
+            continue;
+        }
         if (info->count == 1) {
             mstring_append_fmt(uniforms, "%s%s %s;\n", u, type_str,
                                info->name);
@@ -470,6 +474,21 @@ MString *pgraph_glsl_gen_vsh(const VshState *state, GenVshGlslOptions opts)
                                "    vec4 inlineValue[%d];\n"
                                "};\n\n",
                                num_uniform_attrs);
+        }
+        if (opts.separate_constants_ubo) {
+            /* Layout must match upload_vsh_constants() in vk/shaders.c */
+            const UniformInfo *c = &VshUniformInfo[VshUniform_c];
+            const UniformInfo *fog = &VshUniformInfo[VshUniform_vshCarryFog];
+            assert(fog->count == 1);
+            mstring_append_fmt(output,
+                               "layout(binding = %d, std140) uniform "
+                               VSH_CONSTANTS_UBO_NAME " {\n"
+                               "    %s c[%zd];\n"
+                               "    %s vshCarryFog;\n"
+                               "};\n\n",
+                               opts.constants_ubo_binding,
+                               uniform_element_type_to_str[c->type], c->count,
+                               uniform_element_type_to_str[fog->type]);
         }
         mstring_append_fmt(
             output,

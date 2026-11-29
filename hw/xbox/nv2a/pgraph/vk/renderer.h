@@ -102,6 +102,8 @@ typedef struct StorageBuffer {
     VmaAllocation allocation;
     VkMemoryPropertyFlags properties;
     size_t buffer_offset;
+    /* Bytes of a staging buffer already copied by a partial submit */
+    size_t synced_offset;
     size_t buffer_size;
     uint8_t *mapped;
 } StorageBuffer;
@@ -301,6 +303,9 @@ typedef struct PvideoState {
 typedef struct PGRAPHVkDisplayState {
     ShaderModuleInfo *display_frag;
 
+    /* The last display request kept the previous image, see render_display */
+    bool skipped_in_progress_surface;
+
     VkDescriptorPool descriptor_pool;
     VkDescriptorSetLayout descriptor_set_layout;
     VkDescriptorSet descriptor_set;
@@ -379,7 +384,16 @@ typedef struct PGRAPHVkState {
 
     VkQueue queue;
     VkCommandPool command_pool;
-    VkCommandBuffer command_buffers[2];
+    /*
+     * One (main, aux) pair per submission between two waited finishes: pair 0
+     * is used first, each partial submit (see pgraph_vk_draw_end) moves on to
+     * the next pair while the GPU executes the previous ones.
+     */
+#define NV2A_VK_MAX_PARTIAL_SUBMITS 15
+    VkCommandBuffer command_buffers[2 * (NV2A_VK_MAX_PARTIAL_SUBMITS + 1)];
+    VkFence partial_submit_fences[NV2A_VK_MAX_PARTIAL_SUBMITS];
+    int num_partial_submits;
+    unsigned int draws_since_submit;
 
     VkCommandBuffer command_buffer;
     VkFence command_buffer_fence;
@@ -458,15 +472,42 @@ typedef struct PGRAPHVkState {
     ShaderBinding *shader_binding;
     ShaderModuleInfo *quad_vert_module, *solid_frag_module;
     bool shader_bindings_changed;
+    /* Blend constants last set in command_buffer since the last pipeline bind */
+    float blend_constants[4];
+    bool blend_constants_valid;
     bool use_push_constants_for_uniform_attrs;
 
     Lru shader_module_cache;
     ShaderModuleCacheEntry *shader_module_cache_entries;
 
     // FIXME: Merge these into a structure
-    size_t uniform_buffer_offsets[2];
+    /* pg->frame_time of the last expire_old_surfaces scan */
+    int surfaces_expired_frame_time;
+    bool surfaces_expired_frame_time_valid;
+
+    /* Dynamic UBO offsets in binding order: vsh, psh, vsh constants (c[]) */
+    size_t uniform_buffer_offsets[3];
     bool uniform_buffer_offsets_valid;
     bool uniforms_changed;
+    /*
+     * Copy of the vsh/psh uniform bytes last appended to the staging buffer
+     * in this command buffer, so unchanged uniforms are not appended again.
+     */
+    void *uploaded_uniforms[2];
+    size_t uploaded_uniforms_size[2];
+    /*
+     * Layouts whose allocation bytes are known to equal uploaded_uniforms,
+     * letting update_shader_uniforms skip the comparison when nothing in
+     * them was rewritten since. NULL when unknown.
+     */
+    ShaderUniformLayout *uploaded_uniform_layouts[2];
+    /*
+     * Scratch values for update_shader_uniforms. Kept here rather than on the
+     * stack: they are several KB and would otherwise be re-zeroed every draw
+     * when built with -ftrivial-auto-var-init=zero.
+     */
+    VshUniformValues vsh_uniform_values;
+    PshUniformValues psh_uniform_values;
 
     VkQueryPool query_pool;
     int max_queries_in_flight; // FIXME: Move out to constant
