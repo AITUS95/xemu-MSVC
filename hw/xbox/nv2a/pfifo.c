@@ -131,13 +131,18 @@ static bool pfifo_stall_for_flip(NV2AState *d)
     bool should_stall = false;
 
     if (qatomic_read(&d->pgraph.waiting_for_flip)) {
-        qemu_mutex_lock(&d->pgraph.lock);
-        if (!is_flip_stall_complete(d)) {
+        PGRAPHState *pg = &d->pgraph;
+        qemu_mutex_lock(&pg->lock);
+        if (pgraph_flip_deferred_pending(pg)) {
+            /* At most one flip is left outstanding */
             should_stall = true;
+        } else if (is_flip_stall_complete(d) || pgraph_flip_defer(d)) {
+            /* Done, or held on screen until the flip (see pgraph.c) */
+            pg->waiting_for_flip = false;
         } else {
-            d->pgraph.waiting_for_flip = false;
+            should_stall = true;
         }
-        qemu_mutex_unlock(&d->pgraph.lock);
+        qemu_mutex_unlock(&pg->lock);
     }
 
     return should_stall;

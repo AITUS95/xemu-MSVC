@@ -360,6 +360,9 @@ static VshCarryProgram *vsh_carry_build(const Nv2aVshProgram *full)
 
 void pgraph_vsh_carryover_invalidate_cache(PGRAPHState *pg)
 {
+    /* The pending slice is one of the cached programs */
+    pgraph_vsh_carryover_resolve(pg);
+
     for (int i = 0; i < ARRAY_SIZE(pg->vsh_carry_cached_programs); ++i) {
         VshCarryProgram *cp = pg->vsh_carry_cached_programs[i];
         if (cp) {
@@ -370,8 +373,14 @@ void pgraph_vsh_carryover_invalidate_cache(PGRAPHState *pg)
     }
 }
 
+void pgraph_vsh_carryover_discard_pending(PGRAPHState *pg)
+{
+    pg->vsh_carry_pending = NULL;
+}
+
 void pgraph_vsh_carryover_reset(PGRAPHState *pg)
 {
+    pgraph_vsh_carryover_discard_pending(pg);
     pg->vsh_carry_fog[0] = 0.0f;
     pg->vsh_carry_fog[1] = 0.0f;
     pg->vsh_carry_fog[2] = 0.0f;
@@ -423,6 +432,45 @@ void pgraph_vsh_carryover_update(PGRAPHState *pg)
     }
 
     /*
+     * Most draws write oFog and most programs never read the carried value,
+     * so only save what the slice reads and run it once something needs the
+     * result. Any oFog write sets oFog.x (see apply_fog_writemask), the only
+     * component shaders use, so a newer slice supersedes a pending one; the
+     * other components of the vector then start from the last resolved value.
+     */
+    QEMU_BUILD_BUG_MSG(sizeof(pg->vsh_carry_pending_inputs[0]) !=
+                           sizeof(pg->vertex_attributes[0].inline_value),
+                       "pending inputs and inline values size mismatch");
+    QEMU_BUILD_BUG_MSG(ARRAY_SIZE(pg->vsh_carry_pending_inputs) !=
+                           ARRAY_SIZE(pg->vertex_attributes),
+                       "pending inputs and vertex_attributes size mismatch");
+    for (int i = 0; i < ARRAY_SIZE(pg->vertex_attributes); ++i) {
+        memcpy(pg->vsh_carry_pending_inputs[i],
+               pg->vertex_attributes[i].inline_value,
+               sizeof(pg->vsh_carry_pending_inputs[i]));
+    }
+    if (cp->all_context) {
+        memcpy(pg->vsh_carry_pending_context, pg->vsh_constants,
+               sizeof(pg->vsh_carry_pending_context));
+    } else {
+        for (int i = 0; i < cp->num_context; i++) {
+            int c = cp->context[i];
+            memcpy(pg->vsh_carry_pending_context[c], pg->vsh_constants[c],
+                   sizeof(pg->vsh_constants[c]));
+        }
+    }
+    pg->vsh_carry_pending = cp;
+}
+
+void pgraph_vsh_carryover_resolve(PGRAPHState *pg)
+{
+    VshCarryProgram *cp = pg->vsh_carry_pending;
+    if (!cp) {
+        return;
+    }
+    pg->vsh_carry_pending = NULL;
+
+    /*
      * Only the registers the slice can read need defined values: inputs and
      * outputs are small enough to set in full, temporaries and a0 start at
      * zero, and only the constants the slice reads are copied.
@@ -437,13 +485,11 @@ void pgraph_vsh_carryover_update(PGRAPHState *pg)
         execution_state.address_reg, NULL,
     };
 
-    QEMU_BUILD_BUG_MSG(ARRAY_SIZE(pg->vertex_attributes) * 4 !=
-                           ARRAY_SIZE(execution_state.input_regs),
-                       "input_regs and vertex_attributes size mismatch");
-    for (int i = 0; i < ARRAY_SIZE(pg->vertex_attributes); ++i) {
-        memcpy(&execution_state.input_regs[i * 4],
-               pg->vertex_attributes[i].inline_value, sizeof(float) * 4);
-    }
+    QEMU_BUILD_BUG_MSG(sizeof(pg->vsh_carry_pending_inputs) !=
+                           sizeof(execution_state.input_regs),
+                       "input_regs and pending inputs size mismatch");
+    memcpy(execution_state.input_regs, pg->vsh_carry_pending_inputs,
+           sizeof(execution_state.input_regs));
 
     for (int i = 0; i < ARRAY_SIZE(execution_state.output_regs) / 4; ++i) {
         execution_state.output_regs[i * 4 + 0] = 0.0f;
@@ -455,16 +501,17 @@ void pgraph_vsh_carryover_update(PGRAPHState *pg)
            pg->vsh_carry_fog, sizeof(pg->vsh_carry_fog));
 
     QEMU_BUILD_BUG_MSG(sizeof(execution_state.context_regs) !=
-                           sizeof(pg->vsh_constants),
-                       "context_regs and vsh_constants size mismatch");
+                           sizeof(pg->vsh_carry_pending_context),
+                       "context_regs and pending context size mismatch");
     if (cp->all_context) {
-        memcpy(execution_state.context_regs, pg->vsh_constants,
+        memcpy(execution_state.context_regs, pg->vsh_carry_pending_context,
                sizeof(execution_state.context_regs));
     } else {
         for (int i = 0; i < cp->num_context; i++) {
             int c = cp->context[i];
-            memcpy(&execution_state.context_regs[c * 4], pg->vsh_constants[c],
-                   sizeof(pg->vsh_constants[c]));
+            memcpy(&execution_state.context_regs[c * 4],
+                   pg->vsh_carry_pending_context[c],
+                   sizeof(pg->vsh_carry_pending_context[c]));
         }
     }
 
@@ -473,4 +520,34 @@ void pgraph_vsh_carryover_update(PGRAPHState *pg)
     memcpy(pg->vsh_carry_fog,
            &execution_state.output_regs[NV2AOR_FOG_COORD * 4],
            sizeof(pg->vsh_carry_fog));
+}
+
+/*
+ * Resolve the carried value if the draw about to be set up may read it, that
+ * is unless its vertex program is known to write oFog (then shaders overwrite
+ * the carried oFog.x before using it).
+ */
+void pgraph_vsh_carryover_resolve_for_draw(PGRAPHState *pg)
+{
+    if (!pg->vsh_carry_pending) {
+        return;
+    }
+
+    bool is_vertex_program = GET_MASK(pgraph_reg_r(pg, NV_PGRAPH_CSV0_D),
+                                      NV_PGRAPH_CSV0_D_MODE) == 2;
+    if (!is_vertex_program) {
+        return; /* fixed function computes oFog itself */
+    }
+
+    uint32_t program_start = GET_MASK(pgraph_reg_r(pg, NV_PGRAPH_CSV0_C),
+                                      NV_PGRAPH_CSV0_C_CHEOPS_PROGRAM_START);
+    if (!pg->vsh_carry_cache_dirty &&
+        program_start < NV2A_MAX_TRANSFORM_PROGRAM_LENGTH) {
+        VshCarryProgram *cp = pg->vsh_carry_cached_programs[program_start];
+        if (cp && cp->program.steps) {
+            return;
+        }
+    }
+
+    pgraph_vsh_carryover_resolve(pg);
 }

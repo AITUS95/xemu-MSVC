@@ -382,17 +382,20 @@ static void gl_fence(void)
     glDeleteSync(fence);
 }
 
-void pgraph_gl_sync(NV2AState *d)
+static SurfaceBinding *get_display_surface(NV2AState *d)
 {
     VGADisplayParams vga_display_params;
     d->vga.get_params(&d->vga, &vga_display_params);
 
     SurfaceBinding *surface = pgraph_gl_surface_get_within(d, d->pcrtc.start + vga_display_params.line_offset);
     if (surface == NULL || !surface->color || !surface->width || !surface->height) {
-        qemu_event_set(&d->pgraph.sync_complete);
-        return;
+        return NULL;
     }
+    return surface;
+}
 
+static void update_display(NV2AState *d, SurfaceBinding *surface)
+{
     /* FIXME: Sanity check surface dimensions */
 
     /* Wait for queued commands to complete */
@@ -408,9 +411,32 @@ void pgraph_gl_sync(NV2AState *d)
 
     /* Switch back to original context */
     glo_set_current(g_nv2a_context_render);
+}
+
+void pgraph_gl_sync(NV2AState *d)
+{
+    /* The display buffer already holds the frame shown until the flip */
+    if (!pgraph_flip_deferred_pending(&d->pgraph)) {
+        SurfaceBinding *surface = get_display_surface(d);
+        if (surface == NULL) {
+            qemu_event_set(&d->pgraph.sync_complete);
+            return;
+        }
+        update_display(d, surface);
+    }
 
     qatomic_set(&d->pgraph.sync_pending, false);
     qemu_event_set(&d->pgraph.sync_complete);
+}
+
+bool pgraph_gl_capture_display(NV2AState *d)
+{
+    SurfaceBinding *surface = get_display_surface(d);
+    if (surface == NULL) {
+        return false;
+    }
+    update_display(d, surface);
+    return true;
 }
 
 int pgraph_gl_get_framebuffer_surface(NV2AState *d)

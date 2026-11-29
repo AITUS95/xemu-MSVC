@@ -223,9 +223,32 @@ static void upload_uniform_buffers(PGRAPHState *pg,
 }
 
 /*
- * Games change a few vertex constants between almost every draw, and the fog
- * carryover value changes after every draw, so this block is appended for
- * every draw, straight from the emulated registers.
+ * Whether the vsh constants block (c[] and the fog carryover value) differs
+ * from the copy last appended to the staging buffer, or that copy is gone.
+ */
+static bool vsh_constants_need_upload(PGRAPHState *pg)
+{
+    PGRAPHVkState *r = pg->vk_renderer_state;
+
+    QEMU_BUILD_BUG_ON(sizeof(r->uploaded_vsh_constants) !=
+                      VSH_CONST_UBO_C_SIZE + sizeof(pg->vsh_carry_fog));
+    /* The block's fog slot is only read by shaders without the push constant */
+    bool fog_in_block = !r->shader_binding->vsh_carry_fog_push_constant;
+    if (fog_in_block) {
+        pgraph_vsh_carryover_resolve_for_draw(pg);
+    }
+    return !r->uploaded_vsh_constants_valid ||
+           (fog_in_block &&
+            memcmp(r->uploaded_vsh_constants[NV2A_VERTEXSHADER_CONSTANTS],
+                   pg->vsh_carry_fog, sizeof(pg->vsh_carry_fog))) ||
+           memcmp(r->uploaded_vsh_constants, pg->vsh_constants,
+                  VSH_CONST_UBO_C_SIZE);
+}
+
+/*
+ * Appends the vsh constants block straight from the emulated registers.
+ * Games change some of these between many draws, so it is kept apart from the
+ * other vsh uniforms; when nothing in it changed the previous slice is reused.
  */
 static void upload_vsh_constants(PGRAPHState *pg)
 {
@@ -244,6 +267,11 @@ static void upload_vsh_constants(PGRAPHState *pg)
         pg, BUFFER_UNIFORM_STAGING, fog_data, fog_size, 1, 16);
     assert(fog_offset == r->uniform_buffer_offsets[2] + VSH_CONST_UBO_C_SIZE);
     (void)fog_offset;
+
+    memcpy(r->uploaded_vsh_constants, pg->vsh_constants, VSH_CONST_UBO_C_SIZE);
+    memcpy(r->uploaded_vsh_constants[NV2A_VERTEXSHADER_CONSTANTS],
+           pg->vsh_carry_fog, sizeof(pg->vsh_carry_fog));
+    r->uploaded_vsh_constants_valid = true;
 }
 
 static bool descriptor_set_state_equal(const DescriptorSetState *a,
@@ -322,18 +350,23 @@ void pgraph_vk_update_descriptor_sets(PGRAPHState *pg)
         need_descriptor_write = false;
     }
 
-    /* The constants block is appended for every draw, even if nothing else
-     * changed, so always check for space for it. */
-    VkDeviceSize ubo_buffer_sizes[3] = { VSH_CONST_UBO_SIZE };
-    int num_ubo_ranges = 1;
+    bool need_constants_write = vsh_constants_need_upload(pg);
+
+    VkDeviceSize ubo_buffer_sizes[3];
+    int num_ubo_ranges = 0;
+    if (need_constants_write) {
+        ubo_buffer_sizes[num_ubo_ranges++] = VSH_CONST_UBO_SIZE;
+    }
     if (need_uniform_write) {
         for (int i = 0; i < ARRAY_SIZE(layouts); i++) {
             ubo_buffer_sizes[num_ubo_ranges++] = layouts[i]->total_size;
         }
     }
-    bool need_ubo_staging_buffer_reset = !pgraph_vk_buffer_has_space_for_ranges(
-        pg, BUFFER_UNIFORM_STAGING, ubo_buffer_sizes, num_ubo_ranges,
-        r->device_props.limits.minUniformBufferOffsetAlignment);
+    bool need_ubo_staging_buffer_reset =
+        num_ubo_ranges > 0 &&
+        !pgraph_vk_buffer_has_space_for_ranges(
+            pg, BUFFER_UNIFORM_STAGING, ubo_buffer_sizes, num_ubo_ranges,
+            r->device_props.limits.minUniformBufferOffsetAlignment);
 
     int cached_slot = need_descriptor_write ?
         find_cached_descriptor_set(r, &target_descriptor_state) : -1;
@@ -344,6 +377,7 @@ void pgraph_vk_update_descriptor_sets(PGRAPHState *pg)
     if (need_descriptor_write_reset || need_ubo_staging_buffer_reset) {
         pgraph_vk_finish(pg, VK_FINISH_REASON_NEED_BUFFER_SPACE);
         need_uniform_write = true;
+        need_constants_write = true;
         need_descriptor_write = true;
         target_descriptor_state_valid = false;
         cached_slot = -1;
@@ -352,7 +386,9 @@ void pgraph_vk_update_descriptor_sets(PGRAPHState *pg)
     if (need_uniform_write) {
         upload_uniform_buffers(pg, layouts);
     }
-    upload_vsh_constants(pg);
+    if (need_constants_write) {
+        upload_vsh_constants(pg);
+    }
 
     /*
      * UBO bindings use dynamic offsets, so changing uniform contents only needs
@@ -553,6 +589,16 @@ static void shader_cache_entry_init(Lru *lru, LruNode *node, const void *state)
     key.vsh.glsl_opts.ubo_binding = VSH_UBO_BINDING;
     key.vsh.glsl_opts.separate_constants_ubo = true;
     key.vsh.glsl_opts.constants_ubo_binding = VSH_CONST_UBO_BINDING;
+    /* Push the carryover fog value after the inline values if it fits */
+    size_t push_size = sizeof(((PGRAPHState *)0)->vsh_carry_fog);
+    if (r->use_push_constants_for_uniform_attrs) {
+        push_size += __builtin_popcount(binding->state.vsh.uniform_attrs) * 4 *
+                     sizeof(float);
+    }
+    binding->vsh_carry_fog_push_constant =
+        push_size <= r->device_props.limits.maxPushConstantsSize;
+    key.vsh.glsl_opts.carry_fog_push_constant =
+        binding->vsh_carry_fog_push_constant;
     binding->vsh.module_info = get_and_ref_shader_module_for_key(r, &key);
 
     memset(&key, 0, sizeof(key));
@@ -764,9 +810,38 @@ static bool apply_uniform_updates(ShaderUniformLayout *layout,
         const UniformCopyOp *op = &ops[i];
         const char *src = (const char *)values + op->src_offset;
         char *dst = (char *)layout->allocation + op->dst_offset;
+
+        /*
+         * Values rarely change between draws; compare before copying so an
+         * unchanged layout can be recognized. Arrays without padding are
+         * compared in one go, and the common element sizes get inline
+         * fixed-size compares instead of a library call per element.
+         */
+        if (op->dst_stride == op->size) {
+            size_t n = op->size * op->count;
+            if (memcmp(dst, src, n)) {
+                memcpy(dst, src, n);
+                changed = true;
+            }
+            continue;
+        }
         for (size_t j = 0; j < op->count; j++) {
-            /* Values rarely change between draws; avoid dirtying the copy */
-            if (memcmp(dst, src, op->size)) {
+            bool differs;
+            switch (op->size) {
+            case 4:
+                differs = memcmp(dst, src, 4) != 0;
+                break;
+            case 8:
+                differs = memcmp(dst, src, 8) != 0;
+                break;
+            case 16:
+                differs = memcmp(dst, src, 16) != 0;
+                break;
+            default:
+                differs = memcmp(dst, src, op->size) != 0;
+                break;
+            }
+            if (differs) {
                 memcpy(dst, src, op->size);
                 changed = true;
             }

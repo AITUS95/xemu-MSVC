@@ -921,6 +921,15 @@ static void init_pipeline_key(PGRAPHState *pg, PipelineKey *key)
     }
 }
 
+/* Forget state tracked for command_buffer; call when it starts recording */
+static void reset_bound_state(PGRAPHVkState *r)
+{
+    r->blend_constants_valid = false;
+    r->num_bound_vertex_buffers = 0;
+    r->bound_descriptor_layout = VK_NULL_HANDLE;
+    r->bound_descriptor_set = VK_NULL_HANDLE;
+}
+
 static void set_blend_constants(PGRAPHState *pg)
 {
     PGRAPHVkState *r = pg->vk_renderer_state;
@@ -1233,20 +1242,26 @@ static void create_pipeline(PGRAPHState *pg)
         .pSetLayouts = &r->descriptor_set_layout,
     };
 
+    /* Inline values, then the carryover fog; see push_vertex_attr_values */
     VkPushConstantRange push_constant_range;
+    uint32_t push_constant_size = 0;
     if (r->use_push_constants_for_uniform_attrs) {
         int num_uniform_attributes =
             __builtin_popcount(r->shader_binding->state.vsh.uniform_attrs);
-        if (num_uniform_attributes) {
-            push_constant_range = (VkPushConstantRange){
-                .stageFlags = VK_SHADER_STAGE_VERTEX_BIT,
-                .offset = 0,
-                // FIXME: Minimize push constants
-                .size = num_uniform_attributes * 4 * sizeof(float),
-            };
-            pipeline_layout_info.pushConstantRangeCount = 1;
-            pipeline_layout_info.pPushConstantRanges = &push_constant_range;
-        }
+        // FIXME: Minimize push constants
+        push_constant_size += num_uniform_attributes * 4 * sizeof(float);
+    }
+    if (r->shader_binding->vsh_carry_fog_push_constant) {
+        push_constant_size += sizeof(pg->vsh_carry_fog);
+    }
+    if (push_constant_size) {
+        push_constant_range = (VkPushConstantRange){
+            .stageFlags = VK_SHADER_STAGE_VERTEX_BIT,
+            .offset = 0,
+            .size = push_constant_size,
+        };
+        pipeline_layout_info.pushConstantRangeCount = 1;
+        pipeline_layout_info.pPushConstantRanges = &push_constant_range;
     }
 
     VkPipelineLayout layout;
@@ -1289,23 +1304,27 @@ static void push_vertex_attr_values(PGRAPHState *pg)
 {
     PGRAPHVkState *r = pg->vk_renderer_state;
 
-    if (!r->use_push_constants_for_uniform_attrs) {
-        return;
-    }
-
     // FIXME: Partial updates
 
-    float values[NV2A_VERTEXSHADER_ATTRIBUTES][4];
-    int num_uniform_attrs = 0;
+    /* Layout must match the PushConstants block in glsl/vsh.c */
+    float values[NV2A_VERTEXSHADER_ATTRIBUTES + 1][4] QEMU_UNINITIALIZED;
+    int num_values = 0;
 
-    pgraph_get_inline_values(pg, r->shader_binding->state.vsh.uniform_attrs,
-                             values, &num_uniform_attrs);
+    if (r->use_push_constants_for_uniform_attrs) {
+        pgraph_get_inline_values(pg, r->shader_binding->state.vsh.uniform_attrs,
+                                 values, &num_values);
+    }
+    if (r->shader_binding->vsh_carry_fog_push_constant) {
+        QEMU_BUILD_BUG_ON(sizeof(values[0]) != sizeof(pg->vsh_carry_fog));
+        pgraph_vsh_carryover_resolve_for_draw(pg);
+        memcpy(values[num_values++], pg->vsh_carry_fog,
+               sizeof(pg->vsh_carry_fog));
+    }
 
-    if (num_uniform_attrs > 0) {
+    if (num_values > 0) {
         vkCmdPushConstants(r->command_buffer, r->pipeline_binding->layout,
                            VK_SHADER_STAGE_VERTEX_BIT, 0,
-                           num_uniform_attrs * 4 * sizeof(float),
-                           &values);
+                           num_values * sizeof(values[0]), values);
     }
 }
 
@@ -1318,6 +1337,7 @@ static void bind_descriptor_sets(PGRAPHState *pg)
     assert(r->uniform_buffer_offsets[0] <= UINT32_MAX);
     assert(r->uniform_buffer_offsets[1] <= UINT32_MAX);
     assert(r->uniform_buffer_offsets[2] <= UINT32_MAX);
+    assert(r->uploaded_vsh_constants_valid);
 
     /* Ordered by binding number: vsh, psh, vsh constants */
     uint32_t dynamic_offsets[] = {
@@ -1325,11 +1345,29 @@ static void bind_descriptor_sets(PGRAPHState *pg)
         r->uniform_buffer_offsets[1],
         r->uniform_buffer_offsets[2],
     };
+    QEMU_BUILD_BUG_ON(sizeof(dynamic_offsets) !=
+                      sizeof(r->bound_dynamic_offsets));
+
+    VkPipelineLayout layout = r->pipeline_binding->layout;
+    VkDescriptorSet set = r->descriptor_sets[r->descriptor_set_binding];
+
+    /*
+     * Bound sets stay valid across pipeline binds that use the same layout,
+     * so only a different layout, set or offset needs a new bind.
+     */
+    if (r->bound_descriptor_layout == layout &&
+        r->bound_descriptor_set == set &&
+        !memcmp(r->bound_dynamic_offsets, dynamic_offsets,
+                sizeof(dynamic_offsets))) {
+        return;
+    }
 
     vkCmdBindDescriptorSets(r->command_buffer, VK_PIPELINE_BIND_POINT_GRAPHICS,
-                            r->pipeline_binding->layout, 0, 1,
-                            &r->descriptor_sets[r->descriptor_set_binding],
-                            ARRAY_SIZE(dynamic_offsets), dynamic_offsets);
+                            layout, 0, 1, &set, ARRAY_SIZE(dynamic_offsets),
+                            dynamic_offsets);
+    r->bound_descriptor_layout = layout;
+    r->bound_descriptor_set = set;
+    memcpy(r->bound_dynamic_offsets, dynamic_offsets, sizeof(dynamic_offsets));
 }
 
 static void begin_query(PGRAPHVkState *r)
@@ -1605,6 +1643,7 @@ void pgraph_vk_finish(PGRAPHState *pg, FinishReason finish_reason)
         memset(r->descriptor_cache_buckets, 0,
                sizeof(r->descriptor_cache_buckets));
         r->uniform_buffer_offsets_valid = false;
+        r->uploaded_vsh_constants_valid = false;
         r->in_command_buffer = false;
         bitmap_clear(r->vertex_ram_in_use_bitmap, 0, r->bitmap_size);
         destroy_framebuffers(pg);
@@ -1679,7 +1718,7 @@ static void submit_partial(PGRAPHState *pg)
         .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
     };
     VK_CHECK(vkBeginCommandBuffer(r->command_buffer, &begin_info));
-    r->blend_constants_valid = false;
+    reset_bound_state(r);
     r->draws_since_submit = 0;
 }
 
@@ -1712,7 +1751,7 @@ void pgraph_vk_begin_command_buffer(PGRAPHState *pg)
                                   &command_buffer_begin_info));
     r->command_buffer_start_time = pg->draw_time;
     r->in_command_buffer = true;
-    r->blend_constants_valid = false;
+    reset_bound_state(r);
 }
 
 // FIXME: Refactor below
@@ -2225,24 +2264,34 @@ static void bind_vertex_buffer(PGRAPHState *pg, uint16_t inline_map,
 {
     PGRAPHVkState *r = pg->vk_renderer_state;
 
-    if (r->num_active_vertex_binding_descriptions == 0) {
+    int count = r->num_active_vertex_binding_descriptions;
+    if (count == 0) {
         return;
     }
 
-    VkBuffer buffers[NV2A_VERTEXSHADER_ATTRIBUTES];
-    VkDeviceSize offsets[NV2A_VERTEXSHADER_ATTRIBUTES];
+    VkBuffer buffers[NV2A_VERTEXSHADER_ATTRIBUTES] QEMU_UNINITIALIZED;
+    VkDeviceSize offsets[NV2A_VERTEXSHADER_ATTRIBUTES] QEMU_UNINITIALIZED;
+    bool same = count <= r->num_bound_vertex_buffers;
 
-    for (int i = 0; i < r->num_active_vertex_binding_descriptions; i++) {
+    for (int i = 0; i < count; i++) {
         int attr_idx = r->vertex_attribute_descriptions[i].location;
         int buffer_idx = (inline_map & (1 << attr_idx)) ? BUFFER_VERTEX_INLINE :
                                                           BUFFER_VERTEX_RAM;
         buffers[i] = r->storage_buffers[buffer_idx].buffer;
         offsets[i] = offset + r->vertex_attribute_offsets[attr_idx];
+        same = same && buffers[i] == r->bound_vertex_buffers[i] &&
+               offsets[i] == r->bound_vertex_offsets[i];
     }
 
-    vkCmdBindVertexBuffers(r->command_buffer, 0,
-                           r->num_active_vertex_binding_descriptions, buffers,
-                           offsets);
+    /* Bindings beyond count are unused by the pipeline; keep them as they are */
+    if (same) {
+        return;
+    }
+
+    vkCmdBindVertexBuffers(r->command_buffer, 0, count, buffers, offsets);
+    memcpy(r->bound_vertex_buffers, buffers, count * sizeof(buffers[0]));
+    memcpy(r->bound_vertex_offsets, offsets, count * sizeof(offsets[0]));
+    r->num_bound_vertex_buffers = MAX(r->num_bound_vertex_buffers, count);
 }
 
 static void bind_inline_vertex_buffer(PGRAPHState *pg, VkDeviceSize offset)

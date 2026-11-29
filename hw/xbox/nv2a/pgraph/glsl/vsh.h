@@ -114,6 +114,12 @@ typedef struct GenVshGlslOptions {
      */
     bool separate_constants_ubo;
     int constants_ubo_binding;
+    /*
+     * With separate_constants_ubo: declare vshCarryFog as a push constant,
+     * after inlineValue[] when that is one too, instead of in the constants
+     * block. It changes after almost every draw while c[] mostly does not.
+     */
+    bool carry_fog_push_constant;
 } GenVshGlslOptions;
 
 MString *pgraph_glsl_gen_vsh(const VshState *state,

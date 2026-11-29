@@ -194,6 +194,7 @@ static PGRAPHRenderer pgraph_gl_renderer = {
         .draw_begin = pgraph_gl_draw_begin,
         .draw_end = pgraph_gl_draw_end,
         .flip_stall = pgraph_gl_flip_stall,
+        .capture_display = pgraph_gl_capture_display,
         .flush_draw = pgraph_gl_flush_draw,
         .get_report = pgraph_gl_get_report,
         .image_blit = pgraph_gl_image_blit,

@@ -17,6 +17,13 @@ static void assert_float_near(float actual, float expected)
     g_assert_true(fabsf(actual - expected) <= EPSILON);
 }
 
+/* The carried value as a draw reading it would see */
+static const float *carried_fog(PGRAPHState *pg)
+{
+    pgraph_vsh_carryover_resolve(pg);
+    return pg->vsh_carry_fog;
+}
+
 static void make_mov_output(uint32_t token[4], uint32_t out_idx,
                             uint32_t writemask, uint32_t in_v_idx, bool final)
 {
@@ -54,10 +61,10 @@ static void test_vsh_carryover_reset_defaults(void)
 
     pgraph_vsh_carryover_reset(pg);
 
-    assert_float_near(pg->vsh_carry_fog[0], 0.0f);
-    assert_float_near(pg->vsh_carry_fog[1], 0.0f);
-    assert_float_near(pg->vsh_carry_fog[2], 0.0f);
-    assert_float_near(pg->vsh_carry_fog[3], 1.0f);
+    assert_float_near(carried_fog(pg)[0], 0.0f);
+    assert_float_near(carried_fog(pg)[1], 0.0f);
+    assert_float_near(carried_fog(pg)[2], 0.0f);
+    assert_float_near(carried_fog(pg)[3], 1.0f);
 
     for (int i = 0; i < ARRAY_SIZE(pg->vsh_carry_cached_programs); ++i) {
         g_assert_null(pg->vsh_carry_cached_programs[i]);
@@ -85,10 +92,10 @@ static void test_vsh_carryover_ff_no_op(void)
     pgraph_vsh_carryover_update(pg);
 
     /* Fog must remain at default (0, 0, 0, 1) */
-    assert_float_near(pg->vsh_carry_fog[0], 0.0f);
-    assert_float_near(pg->vsh_carry_fog[1], 0.0f);
-    assert_float_near(pg->vsh_carry_fog[2], 0.0f);
-    assert_float_near(pg->vsh_carry_fog[3], 1.0f);
+    assert_float_near(carried_fog(pg)[0], 0.0f);
+    assert_float_near(carried_fog(pg)[1], 0.0f);
+    assert_float_near(carried_fog(pg)[2], 0.0f);
+    assert_float_near(carried_fog(pg)[3], 1.0f);
     for (int i = 0; i < ARRAY_SIZE(pg->vsh_carry_cached_programs); ++i) {
         g_assert_null(pg->vsh_carry_cached_programs[i]);
     }
@@ -126,7 +133,7 @@ static void test_vsh_carryover_fog_carryover(void)
     pgraph_vsh_carryover_update(pg);
 
     /* Verify Draw 1 updated oFog */
-    assert_float_near(pg->vsh_carry_fog[0], 0.9999f);
+    assert_float_near(carried_fog(pg)[0], 0.9999f);
     g_assert_nonnull(pg->vsh_carry_cached_programs[0]);
 
     /* Draw 2: Program at slot 2 writes only oPos = v1, oFog is omitted */
@@ -147,7 +154,7 @@ static void test_vsh_carryover_fog_carryover(void)
     pgraph_vsh_carryover_update(pg);
 
     /* Verify oFog retained the value from Draw 1! */
-    assert_float_near(pg->vsh_carry_fog[0], 0.9999f);
+    assert_float_near(carried_fog(pg)[0], 0.9999f);
 
     /* Both programs should remain cached */
     g_assert_nonnull(pg->vsh_carry_cached_programs[0]);
@@ -203,7 +210,7 @@ static void test_vsh_carryover_multi_program_cache(void)
     g_assert_nonnull(pg->vsh_carry_cached_programs[0]);
     g_assert_null(pg->vsh_carry_cached_programs[10]);
 
-    Nv2aVshProgram *cached_prog_0 = pg->vsh_carry_cached_programs[0];
+    VshCarryProgram *cached_prog_0 = pg->vsh_carry_cached_programs[0];
 
     /* Switch to slot 10 via CHEOPS_PROGRAM_START without setting
      * vsh_carry_cache_dirty */
@@ -241,8 +248,62 @@ static void test_vsh_carryover_empty_draw(void)
 
     pgraph_vsh_carryover_update(pg);
 
-    assert_float_near(pg->vsh_carry_fog[0], 0.0f);
+    assert_float_near(carried_fog(pg)[0], 0.0f);
     g_assert_null(pg->vsh_carry_cached_programs[0]);
+    g_free(pg);
+}
+
+/*
+ * The slice runs lazily: it must use the inputs and constants of the draw that
+ * wrote oFog, not the ones set up for later draws, and a later oFog write
+ * supersedes it.
+ */
+static void test_vsh_carryover_lazy_inputs(void)
+{
+    PGRAPHState *pg = g_new0(PGRAPHState, 1);
+    setup_pgraph_test_state(pg);
+
+    /* Slot 0: MOV oFog, v0 (final). Slot 2: MOV oPos, v1 (final). */
+    make_mov_output(pg->program_data[0], NV2AOR_FOG_COORD, 0xF, 0, true);
+    make_mov_output(pg->program_data[2], NV2AOR_POS, 0xF, 1, true);
+
+    pg->vertex_attributes[0].inline_value[0] = 0.5f;
+    pgraph_vsh_carryover_update(pg);
+    g_assert_nonnull(pg->vsh_carry_pending);
+
+    /* Inputs change before anything reads the carried value */
+    pg->vertex_attributes[0].inline_value[0] = 0.25f;
+
+    uint32_t c = pgraph_reg_r(pg, NV_PGRAPH_CSV0_C);
+    SET_MASK(c, NV_PGRAPH_CSV0_C_CHEOPS_PROGRAM_START, 2);
+    pgraph_reg_w(pg, NV_PGRAPH_CSV0_C, c);
+    pgraph_vsh_carryover_update(pg);
+
+    /* Slot 2 does not write oFog, so it reads the carried value */
+    pgraph_vsh_carryover_resolve_for_draw(pg);
+    g_assert_null(pg->vsh_carry_pending);
+    assert_float_near(pg->vsh_carry_fog[0], 0.5f);
+
+    /* Two oFog writes in a row: only the last one matters */
+    SET_MASK(c, NV_PGRAPH_CSV0_C_CHEOPS_PROGRAM_START, 0);
+    pgraph_reg_w(pg, NV_PGRAPH_CSV0_C, c);
+    pg->vertex_attributes[0].inline_value[0] = 0.125f;
+    pgraph_vsh_carryover_update(pg);
+    pg->vertex_attributes[0].inline_value[0] = 0.75f;
+    pgraph_vsh_carryover_update(pg);
+
+    /* A program that writes oFog does not need the carried value */
+    pgraph_vsh_carryover_resolve_for_draw(pg);
+    g_assert_nonnull(pg->vsh_carry_pending);
+    assert_float_near(carried_fog(pg)[0], 0.75f);
+
+    /* Invalidating the cache runs the pending slice before freeing it */
+    pg->vertex_attributes[0].inline_value[0] = 0.375f;
+    pgraph_vsh_carryover_update(pg);
+    pgraph_vsh_carryover_invalidate_cache(pg);
+    g_assert_null(pg->vsh_carry_pending);
+    assert_float_near(pg->vsh_carry_fog[0], 0.375f);
+
     g_free(pg);
 }
 
@@ -263,6 +324,8 @@ int main(int argc, char **argv)
 
     g_test_add_func("/xbox/vsh_carryover/empty_draw",
                     test_vsh_carryover_empty_draw);
+    g_test_add_func("/xbox/vsh_carryover/lazy_inputs",
+                    test_vsh_carryover_lazy_inputs);
 
     return g_test_run();
 }
