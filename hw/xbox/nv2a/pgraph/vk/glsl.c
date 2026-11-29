@@ -588,6 +588,13 @@ static void init_layout_from_spv(ShaderModuleInfo *info)
                 SPV_REFLECT_DESCRIPTOR_TYPE_UNIFORM_BUFFER) {
                 continue;
             }
+            /* Uploaded straight from pg->vsh_constants, see shaders.c */
+            if (binding->type_description &&
+                binding->type_description->type_name &&
+                !strcmp(binding->type_description->type_name,
+                        VSH_CONSTANTS_UBO_NAME)) {
+                continue;
+            }
 
             const SpvReflectBlockVariable *block = &binding->block;
             block_to_uniforms(block, &info->uniforms);

@@ -1095,6 +1095,24 @@ void pgraph_vk_render_display(PGRAPHState *pg)
     pgraph_apply_scaling_factor(pg, &width, &height);
 
     PGRAPHVkDisplayState *disp = &r->display;
+
+    /*
+     * Showing a surface that is still being drawn in the open command buffer
+     * needs a full submit and GPU wait first, in the middle of the guest's
+     * frame. Keep the previous (complete) image once instead; the next
+     * request, normally after the flip has ended the command buffer, shows
+     * the new frame. Never skip twice in a row, so the image cannot go stale.
+     */
+    bool drawn_in_open_command_buffer =
+        r->in_command_buffer &&
+        surface->draw_time >= r->command_buffer_start_time;
+    if (drawn_in_open_command_buffer && !disp->skipped_in_progress_surface &&
+        disp->image && disp->width == width && disp->height == height) {
+        disp->skipped_in_progress_surface = true;
+        return;
+    }
+    disp->skipped_in_progress_surface = false;
+
     if (!disp->image || disp->width != width || disp->height != height) {
         create_display_image(pg, width, height);
     }

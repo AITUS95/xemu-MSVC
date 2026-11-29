@@ -455,6 +455,10 @@ void pgraph_vk_init_pipelines(PGRAPHState *pg)
     };
     VK_CHECK(
         vkCreateFence(r->device, &fence_info, NULL, &r->command_buffer_fence));
+    for (int i = 0; i < ARRAY_SIZE(r->partial_submit_fences); i++) {
+        VK_CHECK(vkCreateFence(r->device, &fence_info, NULL,
+                               &r->partial_submit_fences[i]));
+    }
 }
 
 void pgraph_vk_finalize_pipelines(PGRAPHState *pg)
@@ -466,6 +470,9 @@ void pgraph_vk_finalize_pipelines(PGRAPHState *pg)
     finalize_render_passes(r);
 
     vkDestroyFence(r->device, r->command_buffer_fence, NULL);
+    for (int i = 0; i < ARRAY_SIZE(r->partial_submit_fences); i++) {
+        vkDestroyFence(r->device, r->partial_submit_fences[i], NULL);
+    }
 }
 
 static void init_render_pass_state(PGRAPHState *pg, RenderPassState *state)
@@ -921,7 +928,13 @@ static void set_blend_constants(PGRAPHState *pg)
 
     pgraph_argb_pack32_to_rgba_float(pgraph_reg_r(pg, NV_PGRAPH_BLENDCOLOR),
                                      blend_constants);
+    if (r->blend_constants_valid &&
+        !memcmp(r->blend_constants, blend_constants, sizeof(blend_constants))) {
+        return;
+    }
     vkCmdSetBlendConstants(r->command_buffer, blend_constants);
+    memcpy(r->blend_constants, blend_constants, sizeof(blend_constants));
+    r->blend_constants_valid = true;
 }
 
 static void create_pipeline(PGRAPHState *pg)
@@ -1171,9 +1184,14 @@ static void create_pipeline(PGRAPHState *pg)
         .blendConstants[3] = blend_constant[3],
     };
 
-    VkDynamicState dynamic_states[3] = { VK_DYNAMIC_STATE_VIEWPORT,
-                                         VK_DYNAMIC_STATE_SCISSOR };
-    int num_dynamic_states = 2;
+    /*
+     * NV_PGRAPH_BLENDCOLOR is not part of the pipeline key, so the blend
+     * constants must be dynamic state (set in begin_draw).
+     */
+    VkDynamicState dynamic_states[4] = { VK_DYNAMIC_STATE_VIEWPORT,
+                                         VK_DYNAMIC_STATE_SCISSOR,
+                                         VK_DYNAMIC_STATE_BLEND_CONSTANTS };
+    int num_dynamic_states = 3;
 
     snode->has_dynamic_line_width =
         (r->enabled_physical_device_features.wideLines == VK_TRUE) &&
@@ -1299,10 +1317,13 @@ static void bind_descriptor_sets(PGRAPHState *pg)
     assert(r->uniform_buffer_offsets_valid);
     assert(r->uniform_buffer_offsets[0] <= UINT32_MAX);
     assert(r->uniform_buffer_offsets[1] <= UINT32_MAX);
+    assert(r->uniform_buffer_offsets[2] <= UINT32_MAX);
 
+    /* Ordered by binding number: vsh, psh, vsh constants */
     uint32_t dynamic_offsets[] = {
         r->uniform_buffer_offsets[0],
         r->uniform_buffer_offsets[1],
+        r->uniform_buffer_offsets[2],
     };
 
     vkCmdBindDescriptorSets(r->command_buffer, VK_PIPELINE_BIND_POINT_GRAPHICS,
@@ -1343,18 +1364,32 @@ static void end_query(PGRAPHVkState *r)
     r->query_in_flight = false;
 }
 
+/*
+ * Copies the staged bytes not copied yet. A partial submit keeps appending
+ * after them (reset == false); a waited finish starts over (reset == true).
+ */
 static void sync_staging_buffer(PGRAPHState *pg, VkCommandBuffer cmd,
-                                int index_src, int index_dst)
+                                int index_src, int index_dst, bool reset)
 {
     PGRAPHVkState *r = pg->vk_renderer_state;
     StorageBuffer *b_src = &r->storage_buffers[index_src];
     StorageBuffer *b_dst = &r->storage_buffers[index_dst];
+    size_t start = b_src->synced_offset;
+    size_t size = b_src->buffer_offset - start;
 
-    if (!b_src->buffer_offset) {
+    assert(b_src->buffer_offset >= start);
+    if (!size) {
+        if (reset) {
+            b_src->buffer_offset = b_src->synced_offset = 0;
+        }
         return;
     }
 
-    VkBufferCopy copy_region = { .size = b_src->buffer_offset };
+    VkBufferCopy copy_region = {
+        .srcOffset = start,
+        .dstOffset = start,
+        .size = size,
+    };
     vkCmdCopyBuffer(cmd, b_src->buffer, b_dst->buffer, 1, &copy_region);
 
     VkAccessFlags dst_access_mask;
@@ -1386,12 +1421,17 @@ static void sync_staging_buffer(PGRAPHState *pg, VkCommandBuffer cmd,
         .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
         .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
         .buffer = b_dst->buffer,
-        .size = b_src->buffer_offset
+        .offset = start,
+        .size = size,
     };
     vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, dst_stage_mask, 0,
                          0, NULL, 1, &barrier, 0, NULL);
 
-    b_src->buffer_offset = 0;
+    if (reset) {
+        b_src->buffer_offset = b_src->synced_offset = 0;
+    } else {
+        b_src->synced_offset = b_src->buffer_offset;
+    }
 }
 
 static void flush_memory_buffer(PGRAPHState *pg, VkCommandBuffer cmd)
@@ -1510,10 +1550,11 @@ void pgraph_vk_finish(PGRAPHState *pg, FinishReason finish_reason)
         VK_CHECK(vkEndCommandBuffer(r->command_buffer));
 
         VkCommandBuffer cmd = pgraph_vk_begin_single_time_commands(pg); // FIXME: Cleanup
-        sync_staging_buffer(pg, cmd, BUFFER_INDEX_STAGING, BUFFER_INDEX);
+        sync_staging_buffer(pg, cmd, BUFFER_INDEX_STAGING, BUFFER_INDEX, true);
         sync_staging_buffer(pg, cmd, BUFFER_VERTEX_INLINE_STAGING,
-                                BUFFER_VERTEX_INLINE);
-        sync_staging_buffer(pg, cmd, BUFFER_UNIFORM_STAGING, BUFFER_UNIFORM);
+                            BUFFER_VERTEX_INLINE, true);
+        sync_staging_buffer(pg, cmd, BUFFER_UNIFORM_STAGING, BUFFER_UNIFORM,
+                            true);
         flush_memory_buffer(pg, cmd);
         VK_CHECK(vkEndCommandBuffer(r->aux_command_buffer));
         r->in_aux_command_buffer = false;
@@ -1549,6 +1590,15 @@ void pgraph_vk_finish(PGRAPHState *pg, FinishReason finish_reason)
 
         VK_CHECK(vkWaitForFences(r->device, 1, &r->command_buffer_fence,
                                  VK_TRUE, UINT64_MAX));
+        if (r->num_partial_submits) {
+            VK_CHECK(vkWaitForFences(r->device, r->num_partial_submits,
+                                     r->partial_submit_fences, VK_TRUE,
+                                     UINT64_MAX));
+            r->num_partial_submits = 0;
+        }
+        r->command_buffer = r->command_buffers[0];
+        r->aux_command_buffer = r->command_buffers[1];
+        r->draws_since_submit = 0;
 
         r->descriptor_set_index = 0;
         r->descriptor_set_binding = -1;
@@ -1570,6 +1620,85 @@ void pgraph_vk_finish(PGRAPHState *pg, FinishReason finish_reason)
     pgraph_vk_compute_finish_complete(r);
 }
 
+/*
+ * Hand the commands recorded so far to the GPU without waiting, so it works
+ * on them while recording goes on, instead of starting only at the next
+ * finish (which then waits for all of it). Recording continues in the next
+ * command buffer pair. Nothing is reset or reused: staging buffers keep
+ * appending, descriptor sets keep their slots, and in_command_buffer and
+ * command_buffer_start_time stay as they are, so every existing "is this in
+ * use by the GPU" check still treats the submitted work as in flight and
+ * calls pgraph_vk_finish, which waits for everything.
+ */
+#define NV2A_VK_DRAWS_PER_PARTIAL_SUBMIT 512
+
+static void submit_partial(PGRAPHState *pg)
+{
+    PGRAPHVkState *r = pg->vk_renderer_state;
+
+    if (r->in_render_pass) {
+        end_render_pass(r);
+    }
+    VK_CHECK(vkEndCommandBuffer(r->command_buffer));
+
+    VkCommandBuffer cmd = pgraph_vk_begin_single_time_commands(pg);
+    sync_staging_buffer(pg, cmd, BUFFER_INDEX_STAGING, BUFFER_INDEX, false);
+    sync_staging_buffer(pg, cmd, BUFFER_VERTEX_INLINE_STAGING,
+                        BUFFER_VERTEX_INLINE, false);
+    sync_staging_buffer(pg, cmd, BUFFER_UNIFORM_STAGING, BUFFER_UNIFORM, false);
+    flush_memory_buffer(pg, cmd);
+    VK_CHECK(vkEndCommandBuffer(r->aux_command_buffer));
+    r->in_aux_command_buffer = false;
+
+    VkCommandBuffer submit_cmds[] = {
+        r->aux_command_buffer,
+        r->command_buffer,
+    };
+    VkSubmitInfo submit_info = {
+        .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+        .commandBufferCount = ARRAY_SIZE(submit_cmds),
+        .pCommandBuffers = submit_cmds,
+    };
+    VkFence fence = r->partial_submit_fences[r->num_partial_submits];
+    VK_CHECK(vkResetFences(r->device, 1, &fence));
+    nv2a_profile_inc_counter(NV2A_PROF_QUEUE_SUBMIT);
+    VK_CHECK(vkQueueSubmit(r->queue, 1, &submit_info, fence));
+    /*
+     * submit_count is not advanced: the texture and sampler caches treat
+     * entries with submit_time == submit_count as in use by the GPU, which
+     * must include everything submitted since the last waited finish.
+     */
+    r->num_partial_submits++;
+
+    int pair = r->num_partial_submits;
+    r->command_buffer = r->command_buffers[2 * pair];
+    r->aux_command_buffer = r->command_buffers[2 * pair + 1];
+
+    VkCommandBufferBeginInfo begin_info = {
+        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+        .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
+    };
+    VK_CHECK(vkBeginCommandBuffer(r->command_buffer, &begin_info));
+    r->blend_constants_valid = false;
+    r->draws_since_submit = 0;
+}
+
+static void maybe_submit_partial(PGRAPHState *pg)
+{
+    PGRAPHVkState *r = pg->vk_renderer_state;
+
+    if (++r->draws_since_submit < NV2A_VK_DRAWS_PER_PARTIAL_SUBMIT) {
+        return;
+    }
+    /* Occlusion queries are summed per command buffer; keep them whole */
+    if (!r->in_command_buffer || r->in_draw || r->in_aux_command_buffer ||
+        r->debug_depth || r->query_in_flight || r->num_queries_in_flight ||
+        r->num_partial_submits >= NV2A_VK_MAX_PARTIAL_SUBMITS) {
+        return;
+    }
+    submit_partial(pg);
+}
+
 void pgraph_vk_begin_command_buffer(PGRAPHState *pg)
 {
     PGRAPHVkState *r = pg->vk_renderer_state;
@@ -1583,6 +1712,7 @@ void pgraph_vk_begin_command_buffer(PGRAPHState *pg)
                                   &command_buffer_begin_info));
     r->command_buffer_start_time = pg->draw_time;
     r->in_command_buffer = true;
+    r->blend_constants_valid = false;
 }
 
 // FIXME: Refactor below
@@ -1715,6 +1845,8 @@ static void begin_draw(PGRAPHState *pg)
         vkCmdBindPipeline(r->command_buffer, VK_PIPELINE_BIND_POINT_GRAPHICS,
                           r->pipeline_binding->pipeline);
         r->pipeline_binding_changed = false;
+        /* Clear pipelines may not declare them dynamic; set them again */
+        r->blend_constants_valid = false;
         r->pipeline_binding->draw_time = pg->draw_time;
 
         unsigned int vp_width = pg->surface_binding_dim.width,
@@ -1821,6 +1953,8 @@ void pgraph_vk_draw_end(NV2AState *d)
     }
 
     pgraph_vk_set_surface_dirty(pg, color_write, depth_test || stencil_test);
+
+    maybe_submit_partial(pg);
 }
 
 static int compare_memory_sync_requirement_by_addr(const void *p1,

@@ -25,6 +25,14 @@
 #define VSH_UBO_BINDING 0
 #define PSH_UBO_BINDING 1
 #define PSH_TEX_BINDING 2
+/*
+ * c[] and vshCarryFog live in their own UBO, appended directly from
+ * pg->vsh_constants and pg->vsh_carry_fog (std140: vec4 c[192]; vec4 fog;)
+ */
+#define VSH_CONST_UBO_BINDING (PSH_TEX_BINDING + NV2A_MAX_TEXTURES)
+#define VSH_CONST_UBO_C_SIZE sizeof(((PGRAPHState *)0)->vsh_constants)
+#define VSH_CONST_UBO_SIZE \
+    (VSH_CONST_UBO_C_SIZE + sizeof(((PGRAPHState *)0)->vsh_carry_fog))
 
 const size_t MAX_UNIFORM_ATTR_VALUES_SIZE = NV2A_VERTEXSHADER_ATTRIBUTES * 4 * sizeof(float);
 
@@ -37,7 +45,7 @@ static void create_descriptor_pool(PGRAPHState *pg)
     VkDescriptorPoolSize pool_sizes[] = {
         {
             .type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC,
-            .descriptorCount = 2 * num_sets,
+            .descriptorCount = 3 * num_sets,
         },
         {
             .type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
@@ -68,7 +76,7 @@ static void create_descriptor_set_layout(PGRAPHState *pg)
 {
     PGRAPHVkState *r = pg->vk_renderer_state;
 
-    VkDescriptorSetLayoutBinding bindings[2 + NV2A_MAX_TEXTURES];
+    VkDescriptorSetLayoutBinding bindings[3 + NV2A_MAX_TEXTURES];
 
     bindings[0] = (VkDescriptorSetLayoutBinding){
         .binding = VSH_UBO_BINDING,
@@ -90,6 +98,12 @@ static void create_descriptor_set_layout(PGRAPHState *pg)
             .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT,
         };
     }
+    bindings[2 + NV2A_MAX_TEXTURES] = (VkDescriptorSetLayoutBinding){
+        .binding = VSH_CONST_UBO_BINDING,
+        .descriptorCount = 1,
+        .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC,
+        .stageFlags = VK_SHADER_STAGE_VERTEX_BIT,
+    };
     VkDescriptorSetLayoutCreateInfo layout_info = {
         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
         .bindingCount = ARRAY_SIZE(bindings),
@@ -194,8 +208,42 @@ static void upload_uniform_buffers(PGRAPHState *pg,
     r->uniform_buffer_offsets[1] =
         ROUND_UP(r->uniform_buffer_offsets[0] + sizes[0], alignment);
 
+    for (int i = 0; i < ARRAY_SIZE(data); i++) {
+        if (r->uploaded_uniforms_size[i] != sizes[i]) {
+            r->uploaded_uniforms[i] =
+                g_realloc(r->uploaded_uniforms[i], sizes[i]);
+            r->uploaded_uniforms_size[i] = sizes[i];
+        }
+        memcpy(r->uploaded_uniforms[i], data[i], sizes[i]);
+        r->uploaded_uniform_layouts[i] = layouts[i];
+    }
+
     r->uniform_buffer_offsets_valid = true;
     r->uniforms_changed = false;
+}
+
+/*
+ * Games change a few vertex constants between almost every draw, and the fog
+ * carryover value changes after every draw, so this block is appended for
+ * every draw, straight from the emulated registers.
+ */
+static void upload_vsh_constants(PGRAPHState *pg)
+{
+    PGRAPHVkState *r = pg->vk_renderer_state;
+    void *c_data[] = { pg->vsh_constants };
+    VkDeviceSize c_size[] = { VSH_CONST_UBO_C_SIZE };
+    void *fog_data[] = { pg->vsh_carry_fog };
+    VkDeviceSize fog_size[] = { sizeof(pg->vsh_carry_fog) };
+
+    QEMU_BUILD_BUG_ON(VSH_CONST_UBO_C_SIZE % 16 != 0);
+    r->uniform_buffer_offsets[2] = pgraph_vk_append_to_buffer(
+        pg, BUFFER_UNIFORM_STAGING, c_data, c_size, 1,
+        r->device_props.limits.minUniformBufferOffsetAlignment);
+    /* 16-byte aligned, so it lands right after c[] like the std140 block */
+    size_t fog_offset = pgraph_vk_append_to_buffer(
+        pg, BUFFER_UNIFORM_STAGING, fog_data, fog_size, 1, 16);
+    assert(fog_offset == r->uniform_buffer_offsets[2] + VSH_CONST_UBO_C_SIZE);
+    (void)fog_offset;
 }
 
 static bool descriptor_set_state_equal(const DescriptorSetState *a,
@@ -274,20 +322,18 @@ void pgraph_vk_update_descriptor_sets(PGRAPHState *pg)
         need_descriptor_write = false;
     }
 
-    if (!(need_descriptor_write || need_uniform_write)) {
-        return; // Nothing changed
+    /* The constants block is appended for every draw, even if nothing else
+     * changed, so always check for space for it. */
+    VkDeviceSize ubo_buffer_sizes[3] = { VSH_CONST_UBO_SIZE };
+    int num_ubo_ranges = 1;
+    if (need_uniform_write) {
+        for (int i = 0; i < ARRAY_SIZE(layouts); i++) {
+            ubo_buffer_sizes[num_ubo_ranges++] = layouts[i]->total_size;
+        }
     }
-
-    VkDeviceSize ubo_buffer_sizes[2];
-    for (int i = 0; i < ARRAY_SIZE(layouts); i++) {
-        ubo_buffer_sizes[i] = layouts[i]->total_size;
-    }
-    bool need_ubo_staging_buffer_reset =
-        need_uniform_write &&
-        !pgraph_vk_buffer_has_space_for_ranges(
-            pg, BUFFER_UNIFORM_STAGING, ubo_buffer_sizes,
-            ARRAY_SIZE(ubo_buffer_sizes),
-            r->device_props.limits.minUniformBufferOffsetAlignment);
+    bool need_ubo_staging_buffer_reset = !pgraph_vk_buffer_has_space_for_ranges(
+        pg, BUFFER_UNIFORM_STAGING, ubo_buffer_sizes, num_ubo_ranges,
+        r->device_props.limits.minUniformBufferOffsetAlignment);
 
     int cached_slot = need_descriptor_write ?
         find_cached_descriptor_set(r, &target_descriptor_state) : -1;
@@ -306,6 +352,7 @@ void pgraph_vk_update_descriptor_sets(PGRAPHState *pg)
     if (need_uniform_write) {
         upload_uniform_buffers(pg, layouts);
     }
+    upload_vsh_constants(pg);
 
     /*
      * UBO bindings use dynamic offsets, so changing uniform contents only needs
@@ -343,7 +390,7 @@ void pgraph_vk_update_descriptor_sets(PGRAPHState *pg)
         return;
     }
 
-    VkWriteDescriptorSet descriptor_writes[2 + NV2A_MAX_TEXTURES];
+    VkWriteDescriptorSet descriptor_writes[3 + NV2A_MAX_TEXTURES];
 
     VkDescriptorBufferInfo ubo_buffer_infos[2];
     for (int i = 0; i < ARRAY_SIZE(layouts); i++) {
@@ -381,7 +428,23 @@ void pgraph_vk_update_descriptor_sets(PGRAPHState *pg)
         };
     }
 
-    vkUpdateDescriptorSets(r->device, 6, descriptor_writes, 0, NULL);
+    VkDescriptorBufferInfo const_buffer_info = {
+        .buffer = r->storage_buffers[BUFFER_UNIFORM].buffer,
+        .offset = 0,
+        .range = VSH_CONST_UBO_SIZE,
+    };
+    descriptor_writes[2 + NV2A_MAX_TEXTURES] = (VkWriteDescriptorSet){
+        .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+        .dstSet = r->descriptor_sets[r->descriptor_set_index],
+        .dstBinding = VSH_CONST_UBO_BINDING,
+        .dstArrayElement = 0,
+        .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC,
+        .descriptorCount = 1,
+        .pBufferInfo = &const_buffer_info,
+    };
+
+    vkUpdateDescriptorSets(r->device, ARRAY_SIZE(descriptor_writes),
+                           descriptor_writes, 0, NULL);
 
     r->descriptor_set_states[r->descriptor_set_index] = target_descriptor_state;
     cache_descriptor_set(r, r->descriptor_set_index++);
@@ -488,6 +551,8 @@ static void shader_cache_entry_init(Lru *lru, LruNode *node, const void *state)
     key.vsh.glsl_opts.use_push_constants_for_uniform_attrs =
         r->use_push_constants_for_uniform_attrs;
     key.vsh.glsl_opts.ubo_binding = VSH_UBO_BINDING;
+    key.vsh.glsl_opts.separate_constants_ubo = true;
+    key.vsh.glsl_opts.constants_ubo_binding = VSH_CONST_UBO_BINDING;
     binding->vsh.module_info = get_and_ref_shader_module_for_key(r, &key);
 
     memset(&key, 0, sizeof(key));
@@ -689,20 +754,27 @@ static bool shader_state_dirty_for_vk(PGRAPHState *pg)
            !samples_scaled_surface_texture(r);
 }
 
-static void apply_uniform_updates(ShaderUniformLayout *layout,
+/* Returns true if any byte of the layout's allocation was changed */
+static bool apply_uniform_updates(ShaderUniformLayout *layout,
                                   const UniformCopyOp *ops, size_t count,
                                   const void *values)
 {
+    bool changed = false;
     for (size_t i = 0; i < count; i++) {
         const UniformCopyOp *op = &ops[i];
         const char *src = (const char *)values + op->src_offset;
         char *dst = (char *)layout->allocation + op->dst_offset;
         for (size_t j = 0; j < op->count; j++) {
-            memcpy(dst, src, op->size);
+            /* Values rarely change between draws; avoid dirtying the copy */
+            if (memcmp(dst, src, op->size)) {
+                memcpy(dst, src, op->size);
+                changed = true;
+            }
             src += op->size;
             dst += op->dst_stride;
         }
     }
+    return changed;
 }
 
 /*
@@ -721,25 +793,60 @@ static void update_shader_uniforms(PGRAPHState *pg)
     assert(r->shader_binding);
     ShaderBinding *binding = r->shader_binding;
 
-    VshUniformValues vsh_values;
+    VshUniformValues *vsh_values = &r->vsh_uniform_values;
     pgraph_glsl_set_vsh_uniform_values(pg, &binding->state.vsh,
-                                  binding->vsh.uniform_locs, &vsh_values);
-    apply_uniform_updates(&binding->vsh.module_info->uniforms,
-                          binding->vsh.uniform_copies,
-                          binding->vsh.num_uniform_copies, &vsh_values);
+                                  binding->vsh.uniform_locs, vsh_values);
+    bool changed = apply_uniform_updates(&binding->vsh.module_info->uniforms,
+                                         binding->vsh.uniform_copies,
+                                         binding->vsh.num_uniform_copies,
+                                         vsh_values);
 
-    PshUniformValues psh_values;
+    PshUniformValues *psh_values = &r->psh_uniform_values;
     pgraph_glsl_set_psh_uniform_values(pg, binding->psh.uniform_locs,
-                                       &psh_values);
+                                       psh_values);
     for (int i = 0; i < 4; i++) {
         assert(r->texture_bindings[i] != NULL);
         float scale = get_texture_uniform_scale(r, i);
 
-        psh_values.texScale[i] = scale;
+        psh_values->texScale[i] = scale;
     }
-    apply_uniform_updates(&binding->psh.module_info->uniforms,
-                          binding->psh.uniform_copies,
-                          binding->psh.num_uniform_copies, &psh_values);
+    changed |= apply_uniform_updates(&binding->psh.module_info->uniforms,
+                                     binding->psh.uniform_copies,
+                                     binding->psh.num_uniform_copies,
+                                     psh_values);
+
+    /*
+     * c[] is uploaded separately for every draw. The rest rarely changes:
+     * compare the final bytes (not dirty flags) with what was last appended
+     * in this command buffer, whose offsets are still bound.
+     */
+    ShaderUniformLayout *layouts[] = { &binding->vsh.module_info->uniforms,
+                                       &binding->psh.module_info->uniforms };
+    bool same_as_uploaded = r->uniform_buffer_offsets_valid;
+    /*
+     * Fast path: same layouts as the last match and no byte rewritten. A
+     * binding change always takes the full comparison, so a layout freed and
+     * reallocated at the same address is never trusted blindly.
+     */
+    bool known_equal = same_as_uploaded && !changed &&
+                       !r->shader_bindings_changed &&
+                       r->uploaded_uniform_layouts[0] == layouts[0] &&
+                       r->uploaded_uniform_layouts[1] == layouts[1];
+    for (int i = 0; same_as_uploaded && !known_equal && i < ARRAY_SIZE(layouts);
+         i++) {
+        same_as_uploaded =
+            r->uploaded_uniforms_size[i] == layouts[i]->total_size &&
+            !memcmp(r->uploaded_uniforms[i], layouts[i]->allocation,
+                    layouts[i]->total_size);
+    }
+    if (same_as_uploaded) {
+        r->uploaded_uniform_layouts[0] = layouts[0];
+        r->uploaded_uniform_layouts[1] = layouts[1];
+        NV2A_VK_DGROUP_END();
+        return;
+    }
+    r->uploaded_uniform_layouts[0] = r->uploaded_uniform_layouts[1] = NULL;
+
 
     r->uniforms_changed = true;
     nv2a_profile_inc_counter(NV2A_PROF_SHADER_UBO_DIRTY);
@@ -789,6 +896,13 @@ void pgraph_vk_init_shaders(PGRAPHState *pg)
 
 void pgraph_vk_finalize_shaders(PGRAPHState *pg)
 {
+    PGRAPHVkState *r = pg->vk_renderer_state;
+
+    for (int i = 0; i < ARRAY_SIZE(r->uploaded_uniforms); i++) {
+        g_free(r->uploaded_uniforms[i]);
+        r->uploaded_uniforms[i] = NULL;
+        r->uploaded_uniforms_size[i] = 0;
+    }
     shader_cache_finalize(pg);
     destroy_descriptor_sets(pg);
     destroy_descriptor_set_layout(pg);
