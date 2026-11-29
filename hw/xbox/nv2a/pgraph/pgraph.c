@@ -663,6 +663,40 @@ static unsigned int pgraph_texture_state_batch_end(unsigned int method)
     return 0;
 }
 
+/*
+ * FLIP_STALL holds PGRAPH until the flip happens at vblank, so the next frame
+ * cannot be drawn into the buffer still being shown. Games that keep filling
+ * the push buffer meanwhile can then block the CPU until after the vblank and
+ * lose a whole frame. Instead, the display image is rendered from the finished
+ * frame right away and kept while the flip is pending, and PGRAPH goes on with
+ * the next frame. Only one flip is left pending: the next FLIP_STALL waits.
+ */
+static uint32_t flip_read_index(PGRAPHState *pg)
+{
+    return PG_GET_MASK(NV_PGRAPH_SURFACE, NV_PGRAPH_SURFACE_READ_3D);
+}
+
+bool pgraph_flip_defer(NV2AState *d)
+{
+    PGRAPHState *pg = &d->pgraph;
+
+    if (!pg->renderer->ops.capture_display ||
+        !pg->renderer->ops.capture_display(d)) {
+        return false;
+    }
+    pg->flip_deferred = true;
+    pg->flip_deferred_read = flip_read_index(pg);
+    return true;
+}
+
+bool pgraph_flip_deferred_pending(PGRAPHState *pg)
+{
+    if (pg->flip_deferred && flip_read_index(pg) != pg->flip_deferred_read) {
+        pg->flip_deferred = false;
+    }
+    return pg->flip_deferred;
+}
+
 int pgraph_method(NV2AState *d, unsigned int subchannel,
                    unsigned int method, uint32_t parameter,
                    uint32_t *parameters, size_t num_words_available,
@@ -3218,6 +3252,11 @@ void pgraph_pre_savevm_wait(NV2AState *d)
 {
     PGRAPHState *pg = &d->pgraph;
     pg->renderer->ops.pre_savevm_wait(d);
+
+    /* vsh_carry_fog is saved; run the slice still pending for it */
+    qemu_mutex_lock(&pg->lock);
+    pgraph_vsh_carryover_resolve(pg);
+    qemu_mutex_unlock(&pg->lock);
 }
 
 void pgraph_pre_shutdown_trigger(NV2AState *d)

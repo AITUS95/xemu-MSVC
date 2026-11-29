@@ -1069,7 +1069,7 @@ void pgraph_vk_finalize_display(PGRAPHState *pg)
     destroy_descriptor_pool(pg);
 }
 
-void pgraph_vk_render_display(PGRAPHState *pg)
+static bool update_display(PGRAPHState *pg, bool capture)
 {
     NV2AState *d = container_of(pg, NV2AState, pgraph);
     PGRAPHVkState *r = pg->vk_renderer_state;
@@ -1081,7 +1081,7 @@ void pgraph_vk_render_display(PGRAPHState *pg)
         d, d->pcrtc.start + vga_display_params.line_offset);
     if (surface == NULL || !surface->color || !surface->width ||
         !surface->height) {
-        return;
+        return false;
     }
 
     unsigned int width = 0, height = 0;
@@ -1106,10 +1106,11 @@ void pgraph_vk_render_display(PGRAPHState *pg)
     bool drawn_in_open_command_buffer =
         r->in_command_buffer &&
         surface->draw_time >= r->command_buffer_start_time;
-    if (drawn_in_open_command_buffer && !disp->skipped_in_progress_surface &&
-        disp->image && disp->width == width && disp->height == height) {
+    if (!capture && drawn_in_open_command_buffer &&
+        !disp->skipped_in_progress_surface && disp->image &&
+        disp->width == width && disp->height == height) {
         disp->skipped_in_progress_surface = true;
-        return;
+        return false;
     }
     disp->skipped_in_progress_surface = false;
 
@@ -1118,4 +1119,25 @@ void pgraph_vk_render_display(PGRAPHState *pg)
     }
 
     render_display(pg, surface);
+    return true;
+}
+
+void pgraph_vk_render_display(PGRAPHState *pg)
+{
+    /* The image already holds the frame shown until the pending flip */
+    if (pgraph_flip_deferred_pending(pg)) {
+        return;
+    }
+    update_display(pg, false);
+}
+
+bool pgraph_vk_capture_display(NV2AState *d)
+{
+#if HAVE_EXTERNAL_MEMORY
+    /* The UI shows the display image, so it can be held while PGRAPH runs */
+    return update_display(&d->pgraph, true);
+#else
+    /* The UI reads the surface itself; it cannot be held */
+    return false;
+#endif
 }

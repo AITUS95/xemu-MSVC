@@ -120,6 +120,12 @@ typedef struct PGRAPHRenderer {
         void (*draw_begin)(NV2AState *d);
         void (*draw_end)(NV2AState *d);
         void (*flip_stall)(NV2AState *d);
+        /*
+         * Optional: render the display image from the scanned-out surface
+         * now, and keep showing it while pgraph_flip_deferred_pending().
+         * Returns false if the display cannot be held that way.
+         */
+        bool (*capture_display)(NV2AState *d);
         void (*flush_draw)(NV2AState *d);
         void (*get_report)(NV2AState *d, uint32_t parameter);
         void (*image_blit)(NV2AState *d);
@@ -191,9 +197,17 @@ typedef struct PGRAPHState {
     uint32_t vertex_state_shader_v0[4];
     uint32_t program_data[NV2A_MAX_TRANSFORM_PROGRAM_LENGTH][VSH_TOKEN_SIZE];
     bool program_data_dirty;
+    /*
+     * Read vsh_carry_fog only after pgraph_vsh_carryover_resolve() or
+     * pgraph_vsh_carryover_resolve_for_draw(): the slice of the last draw
+     * that wrote oFog runs lazily, from the inputs saved below.
+     */
     float vsh_carry_fog[4];
     bool vsh_carry_cache_dirty;
     VshCarryProgram *vsh_carry_cached_programs[NV2A_MAX_TRANSFORM_PROGRAM_LENGTH];
+    VshCarryProgram *vsh_carry_pending;
+    float vsh_carry_pending_inputs[NV2A_VERTEXSHADER_ATTRIBUTES][4];
+    uint32_t vsh_carry_pending_context[NV2A_VERTEXSHADER_CONSTANTS][4];
 
     uint32_t vsh_constants[NV2A_VERTEXSHADER_CONSTANTS][4];
     bool vsh_constants_dirty[NV2A_VERTEXSHADER_CONSTANTS];
@@ -248,6 +262,12 @@ typedef struct PGRAPHState {
     bool waiting_for_nop;
     bool waiting_for_flip;
     bool waiting_for_context_switch;
+    /*
+     * A FLIP_STALL whose flip has not happened yet, and NV_PGRAPH_SURFACE
+     * READ_3D when it was reached. The flip has happened once READ_3D moves.
+     */
+    bool flip_deferred;
+    uint32_t flip_deferred_read;
 
     bool flush_pending;
     QemuEvent flush_complete;
@@ -291,6 +311,8 @@ int pgraph_method(NV2AState *d, unsigned int subchannel, unsigned int method,
                   uint32_t parameter, uint32_t *parameters,
                   size_t num_words_available, size_t max_lookahead_words,
                   bool inc);
+bool pgraph_flip_defer(NV2AState *d);
+bool pgraph_flip_deferred_pending(PGRAPHState *pg);
 void pgraph_check_within_begin_end_block(PGRAPHState *pg);
 
 void *pfifo_thread(void *arg);
@@ -419,6 +441,9 @@ void pgraph_get_inline_values(PGRAPHState *pg, uint16_t attrs,
 void pgraph_vsh_carryover_reset(PGRAPHState *pg);
 void pgraph_vsh_carryover_invalidate_cache(PGRAPHState *pg);
 void pgraph_vsh_carryover_update(PGRAPHState *pg);
+void pgraph_vsh_carryover_resolve(PGRAPHState *pg);
+void pgraph_vsh_carryover_resolve_for_draw(PGRAPHState *pg);
+void pgraph_vsh_carryover_discard_pending(PGRAPHState *pg);
 
 /* RDI */
 uint32_t pgraph_rdi_read(PGRAPHState *pg, unsigned int select,

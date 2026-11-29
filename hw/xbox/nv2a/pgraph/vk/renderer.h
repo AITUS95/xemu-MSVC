@@ -210,6 +210,8 @@ typedef struct ShaderBinding {
         UniformCopyOp uniform_copies[PshUniform__COUNT];
         size_t num_uniform_copies;
     } psh;
+    /* vshCarryFog is a push constant rather than part of the constants UBO */
+    bool vsh_carry_fog_push_constant;
 } ShaderBinding;
 
 typedef struct TextureKey {
@@ -502,6 +504,24 @@ typedef struct PGRAPHVkState {
      */
     ShaderUniformLayout *uploaded_uniform_layouts[2];
     /*
+     * Copy of the vsh constants block (c[] then the carryover fog) last
+     * appended at uniform_buffer_offsets[2]. While valid and equal to the
+     * emulated registers the block is not appended again.
+     */
+    uint32_t uploaded_vsh_constants[NV2A_VERTEXSHADER_CONSTANTS + 1][4];
+    bool uploaded_vsh_constants_valid;
+    /*
+     * State last set in command_buffer by bind_vertex_buffer and
+     * bind_descriptor_sets, to skip identical rebinds. Cleared whenever
+     * command_buffer starts recording.
+     */
+    VkBuffer bound_vertex_buffers[NV2A_VERTEXSHADER_ATTRIBUTES];
+    VkDeviceSize bound_vertex_offsets[NV2A_VERTEXSHADER_ATTRIBUTES];
+    int num_bound_vertex_buffers;
+    VkPipelineLayout bound_descriptor_layout;
+    VkDescriptorSet bound_descriptor_set;
+    uint32_t bound_dynamic_offsets[3];
+    /*
      * Scratch values for update_shader_uniforms. Kept here rather than on the
      * stack: they are several KB and would otherwise be re-zeroed every draw
      * when built with -ftrivial-auto-var-init=zero.
@@ -651,6 +671,7 @@ void pgraph_vk_unpack_depth_stencil(PGRAPHState *pg, SurfaceBinding *surface,
 void pgraph_vk_init_display(PGRAPHState *pg);
 void pgraph_vk_finalize_display(PGRAPHState *pg);
 void pgraph_vk_render_display(PGRAPHState *pg);
+bool pgraph_vk_capture_display(NV2AState *d);
 
 // texture.c
 void pgraph_vk_init_textures(PGRAPHState *pg);

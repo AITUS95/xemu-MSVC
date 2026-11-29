@@ -219,6 +219,7 @@ static PGRAPHRenderer pgraph_vk_renderer = {
         .draw_begin = pgraph_vk_draw_begin,
         .draw_end = pgraph_vk_draw_end,
         .flip_stall = pgraph_vk_flip_stall,
+        .capture_display = pgraph_vk_capture_display,
         .flush_draw = pgraph_vk_flush_draw,
         .get_report = pgraph_vk_get_report,
         .image_blit = pgraph_vk_image_blit,

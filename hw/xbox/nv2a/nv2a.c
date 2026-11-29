@@ -323,7 +323,9 @@ static void nv2a_reset(NV2AState *d)
     d->pgraph.waiting_for_nop = false;
     d->pgraph.waiting_for_flip = false;
     d->pgraph.waiting_for_context_switch = false;
+    d->pgraph.flip_deferred = false;
 
+    pgraph_vsh_carryover_discard_pending(&d->pgraph);
     d->pgraph.vsh_carry_fog[0] = 0.0f;
     d->pgraph.vsh_carry_fog[1] = 0.0f;
     d->pgraph.vsh_carry_fog[2] = 0.0f;
@@ -440,6 +442,10 @@ static int nv2a_pre_load(void *opaque)
 static int nv2a_post_load(void *opaque, int version_id)
 {
     NV2AState *d = opaque;
+    /* The loaded vsh_carry_fog is already resolved */
+    pgraph_vsh_carryover_discard_pending(&d->pgraph);
+    /* Not saved: a deferred flip stall is simply no longer held back */
+    d->pgraph.flip_deferred = false;
     if (version_id < 5) {
         d->pgraph.vsh_carry_fog[0] = 0.0f;
         d->pgraph.vsh_carry_fog[1] = 0.0f;
