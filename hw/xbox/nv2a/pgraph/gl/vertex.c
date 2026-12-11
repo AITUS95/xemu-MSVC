@@ -68,6 +68,8 @@ static void update_memory_buffer(NV2AState *d, hwaddr addr, hwaddr size,
     addr &= TARGET_PAGE_MASK;
     assert(end < memory_region_size(d->vram));
 
+    pgraph_gl_download_surfaces_in_range_if_dirty(pg, addr, end - addr);
+
     if (memory_buffer_update_cache_contains(cache, addr, end)) {
         return;
     }

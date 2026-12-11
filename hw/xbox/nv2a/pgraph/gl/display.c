@@ -361,6 +361,7 @@ static void render_display(NV2AState *d, SurfaceBinding *surface)
     glColorMask(true, true, true, true);
     glDisable(GL_SCISSOR_TEST);
     glDisable(GL_BLEND);
+    glDisable(GL_COLOR_LOGIC_OP);
     glDisable(GL_STENCIL_TEST);
     glDisable(GL_CULL_FACE);
     glDisable(GL_DEPTH_TEST);
@@ -419,6 +420,7 @@ void pgraph_gl_sync(NV2AState *d)
     if (!pgraph_flip_deferred_pending(&d->pgraph)) {
         SurfaceBinding *surface = get_display_surface(d);
         if (surface == NULL) {
+            qatomic_set(&d->pgraph.sync_pending, false);
             qemu_event_set(&d->pgraph.sync_complete);
             return;
         }
